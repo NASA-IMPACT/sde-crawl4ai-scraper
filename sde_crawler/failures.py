@@ -7,6 +7,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from sde_crawler.documents import utf8_safe
+
 
 def _bucket(reason: str) -> str:
     if reason.startswith("challenge"):
@@ -16,7 +18,7 @@ def _bucket(reason: str) -> str:
             return "not_found"
         if reason in {"http_401", "http_403", "http_auth"}:
             return "access_denied"
-        if reason in {"http_429", "http_503", "http_rate_limit"}:
+        if reason in {"http_429", "http_503", "http_409", "http_rate_limit"}:
             return "rate_limit"
         return "http_other"
     if reason == "crawl_unsuccessful":
@@ -52,11 +54,11 @@ class FailureLog:
     ) -> None:
         record = {
             "ts": datetime.now(timezone.utc).isoformat(),
-            "url": url,
-            "reason": reason,
+            "url": utf8_safe(url),
+            "reason": utf8_safe(reason),
             "status": status,
-            "detail": detail,
-            "title": title,
+            "detail": utf8_safe(detail),
+            "title": utf8_safe(title),
         }
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")

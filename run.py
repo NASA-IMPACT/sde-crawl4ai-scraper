@@ -10,7 +10,7 @@ import os
 import shutil
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +22,78 @@ from sde_crawler.s3upload import upload_job_artifacts
 ROOT = Path(__file__).resolve().parent
 DEFAULT_WORKERS = 3
 DEFAULT_INCOMING = ROOT / "jobs" / "incoming"
+DEFAULT_HEAVY_SLOTS = 2
+
+
+def _job_is_heavy(path: Path) -> bool:
+    try:
+        data = load_job_json(path)
+    except Exception:
+        return False
+    return str(data.get("resource_class") or "").strip().lower() == "heavy"
+
+
+def _run_inbox(
+    jobs: list[Path],
+    *,
+    workers: int,
+    heavy_slots: int,
+    bucket: str | None,
+    verbose: bool,
+    done_dir: Path,
+    failed_dir: Path,
+    log_dir: Path,
+) -> list[tuple[str, int, float, str]]:
+    """Run up to `workers` jobs; at most `heavy_slots` heavy jobs at once."""
+    pending = sorted(jobs, key=lambda p: p.name)
+    in_flight: dict = {}
+    heavy_running = 0
+    results: list[tuple[str, int, float, str]] = []
+
+    def submit(pool: ThreadPoolExecutor, jp: Path, heavy: bool) -> None:
+        nonlocal heavy_running
+        if heavy:
+            heavy_running += 1
+        fut = pool.submit(
+            _run_one,
+            job_path=jp,
+            bucket=bucket,
+            verbose=verbose,
+            done_dir=done_dir,
+            failed_dir=failed_dir,
+            log_dir=log_dir,
+        )
+        in_flight[fut] = (jp, heavy)
+
+    def fill(pool: ThreadPoolExecutor) -> None:
+        while len(in_flight) < workers and pending:
+            pick_i = None
+            pick_heavy = False
+            for i, jp in enumerate(pending):
+                heavy = _job_is_heavy(jp)
+                if heavy and heavy_running >= heavy_slots:
+                    continue
+                pick_i = i
+                pick_heavy = heavy
+                break
+            if pick_i is None:
+                break
+            submit(pool, pending.pop(pick_i), pick_heavy)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        fill(pool)
+        while in_flight:
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in done:
+                _jp, was_heavy = in_flight.pop(fut)
+                if was_heavy:
+                    heavy_running = max(0, heavy_running - 1)
+                coll_id, code, elapsed, detail = fut.result()
+                status = "ok" if code == 0 else f"FAIL {detail}"
+                print(f"  {coll_id}: {status}  ({elapsed / 60:.1f} min)", flush=True)
+                results.append((coll_id, code, elapsed, detail))
+            fill(pool)
+    return results
 
 
 def _load_env_files() -> None:
@@ -112,6 +184,7 @@ def _run_one(
                     documents_path=docs_json,
                     failures_path=fails,
                     summary_path=summary,
+                    s3_prefix=cfg.get("s3_prefix"),
                 )
                 out.write("\n# s3 " + ", ".join(f"{k}={v}" for k, v in uploaded.items()) + "\n")
                 if uploaded.get("documents"):
@@ -154,6 +227,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs-dir", default=str(DEFAULT_INCOMING))
     parser.add_argument("--job", help="single JSON job file")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
+    parser.add_argument(
+        "--heavy-slots",
+        type=int,
+        default=int(os.environ.get("SDE_HEAVY_SLOTS", DEFAULT_HEAVY_SLOTS)),
+        help="Max concurrent jobs marked resource_class=heavy",
+    )
     parser.add_argument("--bucket", default=os.environ.get("SDE_S3_BUCKET", ""))
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -194,27 +273,23 @@ def main(argv: list[str] | None = None) -> int:
     done_dir = incoming.parent / "done" if incoming.name == "incoming" else incoming / "done"
     failed_dir = incoming.parent / "failed" if incoming.name == "incoming" else incoming / "failed"
 
-    print(f"Jobs: {len(jobs)}  workers={workers}  bucket={bucket or '(local only)'}", flush=True)
+    heavy_slots = max(1, int(args.heavy_slots))
+    print(
+        f"Jobs: {len(jobs)}  workers={workers}  heavy_slots={heavy_slots}  "
+        f"bucket={bucket or '(local only)'}",
+        flush=True,
+    )
 
-    results: list[tuple[str, int, float, str]] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {
-            pool.submit(
-                _run_one,
-                job_path=jp,
-                bucket=bucket,
-                verbose=args.verbose,
-                done_dir=done_dir,
-                failed_dir=failed_dir,
-                log_dir=ROOT / "logs" / "jobs",
-            ): jp
-            for jp in jobs
-        }
-        for fut in as_completed(futs):
-            coll_id, code, elapsed, detail = fut.result()
-            status = "ok" if code == 0 else f"FAIL {detail}"
-            print(f"  {coll_id}: {status}  ({elapsed / 60:.1f} min)", flush=True)
-            results.append((coll_id, code, elapsed, detail))
+    results = _run_inbox(
+        jobs,
+        workers=workers,
+        heavy_slots=heavy_slots,
+        bucket=bucket,
+        verbose=args.verbose,
+        done_dir=done_dir,
+        failed_dir=failed_dir,
+        log_dir=ROOT / "logs" / "jobs",
+    )
 
     print("SUMMARY", flush=True)
     for coll_id, code, elapsed, _ in sorted(results):
