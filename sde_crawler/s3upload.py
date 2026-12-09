@@ -27,10 +27,11 @@ def upload_job_artifacts(
     documents_path: Path,
     failures_path: Path,
     summary_path: Path,
+    s3_prefix: str | None = None,
 ) -> dict[str, str]:
     from sde_crawler.job import s3_keys_for_collection
 
-    keys = s3_keys_for_collection(coll_id)
+    keys = s3_keys_for_collection(coll_id, prefix=s3_prefix)
     uploaded: dict[str, str] = {}
 
     for label, path, key in (

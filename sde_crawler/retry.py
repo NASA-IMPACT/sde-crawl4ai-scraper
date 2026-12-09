@@ -16,6 +16,7 @@ RETRYABLE_REASONS = frozenset(
         "http_502",
         "http_504",
         "http_500",
+        "http_408",
     }
 )
 

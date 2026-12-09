@@ -8,7 +8,15 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from sde_crawler.defaults import DEFAULT_CHECKPOINT_ARRAY_MAX_BYTES
+
 logger = logging.getLogger(__name__)
+
+
+def utf8_safe(value: str) -> str:
+    if not value:
+        return value
+    return value.encode("utf-8", "replace").decode("utf-8")
 
 
 def write_json_array(jsonl_path: Path, json_path: Path) -> Path:
@@ -64,21 +72,34 @@ class DocumentLog:
         return bool(self._bucket and self._s3_key)
 
     def write(self, doc: dict) -> None:
+        safe = {k: utf8_safe(v) if isinstance(v, str) else v for k, v in doc.items()}
         with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(doc, ensure_ascii=False) + "\n")
+            f.write(json.dumps(safe, ensure_ascii=False) + "\n")
         self.count += 1
         self._since_upload += 1
         if self._since_upload >= self._checkpoint_pages:
-            self.flush_s3()
+            self.flush_s3(final=False)
 
     def flush_if_due(self) -> None:
         if self._since_upload <= 0:
             return
         if (time.monotonic() - self._last_upload) >= self._checkpoint_seconds:
-            self.flush_s3()
+            self.flush_s3(final=False)
 
-    def flush_s3(self) -> str | None:
+    def flush_s3(self, *, final: bool = False) -> str | None:
         if not self.s3_enabled or self.count == 0 or not self.path.exists():
+            return None
+        size = self.path.stat().st_size
+        if not final and size > DEFAULT_CHECKPOINT_ARRAY_MAX_BYTES:
+            # Mid-run array rebuild doubles a multi-GB file on disk and RAM.
+            # Local jsonl stays the source of truth until the job ends.
+            logger.info(
+                "skip mid-run JSON array checkpoint (%s bytes, %s docs)",
+                size,
+                self.count,
+            )
+            self._since_upload = 0
+            self._last_upload = time.monotonic()
             return None
         try:
             from sde_crawler.s3upload import upload_file
